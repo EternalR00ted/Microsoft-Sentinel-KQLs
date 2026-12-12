@@ -55,9 +55,10 @@ Nobody wants a recon rule that fires every time the helpdesk opens a command pro
 - Commands from the same account and launcher should land in one alert. Defender groups results when the entities, custom details and dynamic details match, so the custom details stick to things that stay the same across a session, like the account and the launching process. The Summary, TargetGroup and Member columns are in the results for hunting, but they aren't custom details. Add them if you want an alert per command.
 - The commands IT runs all day are left out: `nltest /dsgetdc`, `/sc_query` and `/sc_verify`, `net user` for one named user, `net use`, `net time`, `setspn` for one exact SPN, and `net localgroup`.
 - `net.exe` hands each command to a `net1.exe` child. The net rules drop that copy so one command makes one event. The same idea applies to a shell wrapping AdFind or SharpHound, so a batch file doesn't double the alert.
-- New custom detections scan the last 30 days as soon as you save them. The NRT rules have `ingestion_time() > ago(1d)` in them so your first day isn't a month's worth of alerts. The two hourly rules only look at the last 2 hours.
+- New custom detections scan the last 30 days as soon as you save them. The NRT rules have `ingestion_time() > ago(1d)` in them so your first day isn't a month's worth of alerts. The two hourly rules only look at the last 2 hours. The burst rule's scanner check also reads the last 4 hours of logons, which is all an hourly rule gets.
 - The burst rules have their thresholds at the top. The defaults are 4 different tools in one sitting and 30 hosts in an hour.
 - Defender's own processes (MsSense.exe and SenseIR.exe) are ignored as launchers in the burst rule.
+- Credentialed vulnerability scans often run their commands over WMI as the scan account, which looks just like wmiexec. The burst rule doesn't ignore WmiPrvSE.exe or the scan account outright. It only drops a scan account sitting when that account logged on to the device from one of your scanner IPs in the window and didn't log on there from anywhere else. Stolen scan creds used from another box still fire.
 - Each rule caps out at 150 alerts per run. If one of these gets anywhere near that, something's wrong.
 - None of them take automated response actions. Every alert goes to a person.
 
@@ -75,12 +76,13 @@ The PowerShell AD module (`Get-ADUser`, `Get-ADGroupMember`). Admins use it all 
 - "Many hosts contacted on admin ports" needs aggregated reporting turned on (Settings > Endpoints > Advanced features). Microsoft says it can take up to 7 days for the data to show up after you turn it on.
 - "Many hosts contacted on admin ports" only counts RFC 1918 addresses. If your internal ranges are different, change the RemoteIPType line.
 - The Defender for Identity v2.x sensor contacts devices on 135 and 3389 to resolve their names, so "Many hosts contacted on admin ports" leaves its process out. Without that, every domain controller would fire every hour.
+- "Recon command burst" needs your vulnerability scanner's account SID and IPs at the top of the query. The SID is in the AccountSid column of any alert a scan sets off. With the placeholders left in, the rule still runs, but your credentialed scans will keep firing it.
 - "BloodHound output written to disk" depends on Defender logging the file writes. Run SharpHound once in a lab and check the files show up in DeviceFileEvents.
 - Defender for Identity is optional, but it covers the LDAP side these can't see.
 
 ## Deploying one
 
-1. Run the query in Advanced hunting over the last 30 days first. Comment out the `ingestion_time()` line for this run, or you'll only see the last day. Count rows per day to get a rough idea of how noisy it'll be in your tenant.
+1. Run the query in Advanced hunting over the last 30 days first. Comment out the `ingestion_time()` line for this run, or you'll only see the last day. The burst rule has two of them. Comment out both, or the scanner check only sees 4 hours of logons. Count rows per day to get a rough idea of how noisy it'll be in your tenant.
 2. Create the detection rule and use `<Company> - MDE - <rule name>` as the alert title. Copy only the query and leave the header out. Continuous (NRT) rules won't take a query with comments in it, and that includes the line you commented out in step 1. If the portal still won't offer Continuous (NRT), delete the `ingestion_time()` line and try again. Microsoft's own NRT example uses it, but it isn't on the NRT operator list.
 3. Set the frequency from the table above.
 4. Map entities. Defender data maps on its own.
@@ -94,7 +96,7 @@ The thresholds and lists in the queries are just my defaults. Tune them for your
 
 All 13 are Testing. None of them have run in a live tenant yet.
 
-The matching logic was tested offline with 219 checks. They cover normal use, obfuscated versions built from ArgFuscator's models, and lookalikes that shouldn't fire, like `net localgroup`, `net user /comment:"group lead"`, `nltest /dsgetdc` and French group names with accents. The tests run the same regex strings through Python's engine, and the patterns only use features that behave the same in Python and KQL. Every query also got a second pass for syntax, column names and the NRT rules. The queries themselves still need their first real run in Advanced hunting.
+The matching logic was tested offline with 219 checks. They cover normal use, obfuscated versions built from ArgFuscator's models, and lookalikes that shouldn't fire, like `net localgroup`, `net user /comment:"group lead"`, `nltest /dsgetdc` and French group names with accents. The tests run the same regex strings through Python's engine, and the patterns only use features that behave the same in Python and KQL. The scanner check in the burst rule got 18 offline checks of its own, like a second source IP, RDP from the scanner, IPv4-mapped addresses and logons outside the window. Every query also got a second pass for syntax, column names and the NRT rules. The queries themselves still need their first real run in Advanced hunting.
 
 ## Credit
 
@@ -141,6 +143,7 @@ This is still a work in progress and I'll keep adding rules as I build them. If 
 - [Microsoft Learn, Aggregated reporting in Defender for Endpoint](https://learn.microsoft.com/en-us/defender-endpoint/aggregated-reporting)
 - [Microsoft Learn, Defender for Identity alerts in Microsoft Defender format](https://learn.microsoft.com/en-us/defender-for-identity/alerts-xdr)
 - [Microsoft Learn, DeviceNetworkEvents](https://learn.microsoft.com/en-us/defender-xdr/advanced-hunting-devicenetworkevents-table)
+- [Microsoft Learn, DeviceLogonEvents](https://learn.microsoft.com/en-us/defender-xdr/advanced-hunting-devicelogonevents-table)
 - [Microsoft Learn, Network Name Resolution in Defender for Identity](https://learn.microsoft.com/en-us/defender-for-identity/nnr-policy)
 - [Cobalt Strike user guide, Network and Host Enumeration](https://hstechdocs.helpsystems.com/manuals/cobaltstrike/current/userguide/content/topics/post-exploitation_network-host-enumeration.htm)
 - [Lansweeper, How Lansweeper scans antivirus information](https://docs.lansweeper.com/classic/docs/how-lansweeper-scans-antivirus-information)
