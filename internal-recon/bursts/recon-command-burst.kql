@@ -9,27 +9,45 @@
 // Runs:      Every hour
 // Severity:  Medium
 // MITRE:     T1033, T1082, T1016, T1049, T1057, T1069, T1087, T1135, T1482
-// Tables:    DeviceProcessEvents
+// Tables:    DeviceProcessEvents, DeviceLogonEvents
 // Custom details: Tools, Launchers
 //
 // Needs:
 //   - Nothing beyond Defender for Endpoint.
+//   - Your vulnerability scanner's account SID in ScanAccountSids and its IPs in ScannerIPs.
+//     If they're left as placeholders, nothing gets dropped and the rule fires like before.
 //
 // Heads up: MsSense.exe and SenseIR.exe are Defender's own processes, so they're ignored as
 // launchers. Intune scripts run through AgentExecutor.exe. If an inventory script trips this,
 // add AgentExecutor.exe to IgnoredLaunchers, but know that anyone with Intune admin then gets
 // the same pass.
 //
+// Vulnerability scanners: credentialed scans often run their commands over WMI. The tools run
+// as the scan account with WmiPrvSE.exe in the chain, which is the same shape as wmiexec. So
+// WmiPrvSE.exe isn't ignored, and the scan account isn't ignored on its own. A scan account
+// sitting only gets dropped when that account logged on to the device from a ScannerIPs
+// address within ScanLookback of the sitting, and didn't log on there from anywhere else.
+// Scan creds used from any other box still fire. A compromised scanner won't, so treat the
+// scanner and the scan account as Tier 0.
+//
 // Triage (paste into Recommended actions):
 //   - Check the tools, the sample commands and what launched them.
 //   - Escalate if it isn't an admin troubleshooting, or if a launcher is a web server, Office,
 //     a script host, wmiprvse or something in a user or temp folder.
+//   - If it's the scan account, either it logged on from somewhere other than the scanner or
+//     MDE has no scanner logon for that device. Find where it logged on from. Only the
+//     scanner should ever use it.
 //   - Close if it's ticketed troubleshooting.
 //
-// Tune: MinTools and IgnoredLaunchers at the top of the query.
+// Tune: MinTools, IgnoredLaunchers, ScanAccountSids, ScannerIPs and ScanLookback at the top of
+// the query. Hourly custom detections only get 4 hours of data, so keep ScanLookback at 2h or
+// under.
 
 let MinTools = 4;
 let IgnoredLaunchers = dynamic(["MsSense.exe", "SenseIR.exe"]);
+let ScanAccountSids = dynamic(["S-1-5-21-REPLACE-ME"]);
+let ScannerIPs = dynamic(["192.0.2.10"]);
+let ScanLookback = 2h;
 let ReconTools = datatable(Image:string, Tool:string) [
     "whoami.exe", "whoami",
     "hostname.exe", "hostname",
@@ -58,6 +76,14 @@ let ReconTools = datatable(Image:string, Tool:string) [
     "net.exe", "net",
     "net1.exe", "net"
 ];
+let ScanLogons = DeviceLogonEvents
+    | where ingestion_time() > ago(4h)
+    | where ActionType == "LogonSuccess" and AccountSid in~ (ScanAccountSids)
+    | extend SrcIP = replace_string(RemoteIP, "::ffff:", "")
+    | extend IsInteractive = LogonType in~ ("Interactive", "RemoteInteractive", "CachedInteractive", "CachedRemoteInteractive", "Unlock", "CachedUnlock")
+    | extend IsScanner = not(IsInteractive) and coalesce(ipv4_is_in_any_range(SrcIP, ScannerIPs), false)
+    | extend IsForeign = IsInteractive or (not(IsScanner) and isnotempty(SrcIP) and SrcIP !in ("-", "127.0.0.1", "::1"))
+    | project DeviceId, AccountSid, LogonTime = Timestamp, IsScanner, IsForeign;
 DeviceProcessEvents
 | where ingestion_time() > ago(2h)
 | where InitiatingProcessFileName !in~ (IgnoredLaunchers) and InitiatingProcessParentFileName !in~ (IgnoredLaunchers)
@@ -78,4 +104,10 @@ DeviceProcessEvents
             by DeviceId, DeviceName, AccountDomain, AccountName, AccountSid, Sitting
 | extend ToolCount = array_length(Tools)
 | where ToolCount >= MinTools
+| join kind=leftouter ScanLogons on DeviceId, AccountSid
+| extend InWindow = LogonTime between ((FirstSeen - ScanLookback) .. LastSeen)
+| summarize ScannerLogons = countif(InWindow and IsScanner), ForeignLogons = countif(InWindow and IsForeign),
+            take_any(Timestamp, ReportId, ToolCount, Tools, Launchers, FirstSeen, LastSeen, SampleCommands)
+            by DeviceId, DeviceName, AccountDomain, AccountName, AccountSid, Sitting
+| where not(AccountSid in~ (ScanAccountSids) and ScannerLogons > 0 and ForeignLogons == 0)
 | project Timestamp, ReportId, DeviceId, DeviceName, AccountDomain, AccountName, AccountSid, ToolCount, Tools, Launchers, FirstSeen, LastSeen, SampleCommands
