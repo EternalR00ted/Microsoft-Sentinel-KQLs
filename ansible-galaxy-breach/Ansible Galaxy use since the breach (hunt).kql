@@ -1,0 +1,80 @@
+// Ansible Galaxy use since the breach (hunt)
+//
+// Lists every device that used Ansible Galaxy since December 7, 2026. That's the day an
+// attacker ran code on Galaxy's own servers. It also flags the attacker's uploads if one
+// ever landed on a device. One row per finding and device.
+//
+// Run in: Defender portal > Advanced hunting. Needs Defender for Endpoint Plan 2.
+// It only reads data, so it's safe to run any time. It isn't a rule.
+//
+// Run it soon. Advanced hunting goes back 30 days by default, so December 7 drops out on
+// January 6, 2027. Microsoft 365 E5 tenants get up to 90 days, which makes it March 7.
+//
+// Reading the result:
+//   - 1. Attacker's upload: escalate. Nobody should have one of these.
+//   - 2. Git command injection: escalate. It's CVE-2026-16493, a separate flaw.
+//   - 3. Collection or role pulled: check what was pulled. README.md says how.
+//   - 4. Galaxy network traffic: Evidence names the process. A browser is a person. Nexus
+//     or Artifactory is a mirror.
+//   - 5. Other ansible-galaxy command: mostly listing and searching.
+//   - 6. Ansible installed: context, from Defender's software inventory.
+//   - No rows doesn't mean you're clean. A host without Defender never shows up here.
+//
+// This file has no blank lines, on purpose. The Defender query editor treats a blank line
+// as the end of a query and only runs the part your cursor is in.
+//
+let Since = datetime(2026-12-07);
+let GalaxyClient = dynamic(["ansible-galaxy", "ansible galaxy"]);
+let GalaxyHosts = dynamic(["galaxy.ansible.com", "ansible-galaxy-ng.s3", "ansible-galaxy.s3"]);
+let AttackerNames = dynamic(["exfilpoc", "exfilprobe", "exfilprobe2", "exfilprobe3", "exfilprobe4", "exfilprobe5", "pwnfrag"]);
+let AttackerHashes = dynamic([
+    "1b8b86bf4e53c3b1d1a9b904c3d6b6ef7b318d618984a47a420a26e735ff21bc",
+    "4be42d355faf44b0677a53a38423d7e5be706bd168a3b937232b31b4268ad089",
+    "60073b37caba938f446c86360e5508f7468398d176161d13bf9d0724b5b947d9",
+    "b9494b3aa1db0febfb7497cac9b8510b0e7a37ac38097f005844dfb22040b2d9",
+    "b26a9a52c397b8ab27f008b3cf392d5bf3515b91a09a3f30b4ce5dd18108bb08",
+    "a8ca8eaab567d385d2be33e32cf7c550746c781ab5418d3593f14db3722ebdec",
+    "db10ff9bd1461c69add7b1bfa7f16630b36dd91b7b79ce61d946cb009582fdd7",
+    "3dab1e1c08024a634568f49cccaa8d5ab9926fea65ea8d4f71b48ffd1bb18913",
+    "823640903810e9759a8ed13321673dc1e79e696b5727c46396d7576ecc1775a4",
+    "968d4a2a8fe1d97d58830554d55df6025d4900302d4aa528ecfad0cddaa69882",
+    "3c746a9c64448658e0f733227eb5bce78c9df12fc5a042e8f30292898fccaf1b",
+    "ea22f0d1d6ab804d7403dee715ad5ae9c268e52d08de3c3b8b1a802e6e5cd564",
+    "83c0cbe0f563cebd90466b0c6c27baf1787453ff616a1ceb335cb6de0fa6035b",
+    "b26894bb9d67baee7a13b95b5f5b93085a7032fa8e0be57b4a37458556db2a41"]);
+let GalaxyCommands = DeviceProcessEvents
+    | where Timestamp >= Since
+    | where ProcessCommandLine has_any (GalaxyClient)
+        or (ProcessCommandLine has "sshCommand" and InitiatingProcessCommandLine has_any (GalaxyClient))
+    | project Timestamp, DeviceName, DeviceId, Account = AccountName, Evidence = ProcessCommandLine,
+        Finding = case(
+            ProcessCommandLine has_any (AttackerNames), "1. Attacker's upload",
+            ProcessCommandLine has "sshCommand", "2. Git command injection",
+            ProcessCommandLine matches regex @"ansible[- ]galaxy.*\b(install|download)\b", "3. Collection or role pulled",
+            "5. Other ansible-galaxy command");
+let GalaxyFiles = DeviceFileEvents
+    | where Timestamp >= Since and ActionType !startswith "FileDeleted"
+    | where FileName in ("GALAXY.yml", ".galaxy_install_info")
+        or FileOriginUrl has_any (GalaxyHosts)
+        or FolderPath has_any (AttackerNames)
+        or FileName has_any (AttackerNames)
+        or SHA256 in (AttackerHashes)
+    | project Timestamp, DeviceName, DeviceId, Account = InitiatingProcessAccountName, Evidence = FolderPath,
+        Finding = iff(FolderPath has_any (AttackerNames) or FileName has_any (AttackerNames) or SHA256 in (AttackerHashes),
+            "1. Attacker's upload", "3. Collection or role pulled");
+let GalaxyTraffic = DeviceNetworkEvents
+    | where Timestamp >= Since
+    | where RemoteUrl has_any (GalaxyHosts) or InitiatingProcessCommandLine has_any (GalaxyClient)
+    | project Timestamp, DeviceName, DeviceId, Account = InitiatingProcessAccountName,
+        Evidence = strcat(InitiatingProcessFileName, " to ", iff(isnotempty(RemoteUrl), RemoteUrl, RemoteIP)),
+        Finding = "4. Galaxy network traffic";
+let AnsibleInstalled = DeviceTvmSoftwareInventory
+    | where SoftwareName contains "ansible"
+    | project Timestamp = datetime(null), DeviceName, DeviceId, Account = "",
+        Evidence = strcat(SoftwareName, " ", SoftwareVersion),
+        Finding = "6. Ansible installed";
+union GalaxyCommands, GalaxyFiles, GalaxyTraffic, AnsibleInstalled
+| summarize FirstSeen = min(Timestamp), LastSeen = max(Timestamp), Events = count(),
+    Accounts = make_set_if(Account, isnotempty(Account), 10), Evidence = make_set(Evidence, 50)
+    by Finding, DeviceName, DeviceId
+| sort by Finding asc, LastSeen desc
