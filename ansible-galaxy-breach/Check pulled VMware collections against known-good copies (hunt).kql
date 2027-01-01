@@ -1,0 +1,47 @@
+// Check pulled VMware collections against known-good copies (hunt)
+//
+// Run this when "Ansible Galaxy use since the breach (hunt).kql" shows community.vmware or
+// vmware.vmware. It tells you if the copy on a device is the real one.
+//
+// Run in: Defender portal > Advanced hunting. Needs Defender for Endpoint Plan 2.
+// It only reads data, so it's safe to run any time. It isn't a rule.
+//
+// How it works: FILES.json lists the checksum of every file in a collection. ansible-galaxy
+// won't install a file that doesn't match it. So one good checksum on FILES.json clears
+// everything that was installed.
+//
+// Reading the Result column:
+//   - OK: that copy is the real one.
+//   - Version pulled: the install record. FolderPath has the version.
+//   - No hash recorded: Defender saw the file but has no checksum for it. Check on the
+//     device. README.md has the command. No FILES.json row at all means the same thing.
+//   - DOES NOT MATCH: make sure the version is in KnownGood first. If it is, escalate.
+//
+// To check other collections, add them to KnownGood and to the two FolderPath lines.
+// README.md says where to get the checksums.
+//
+// This file has no blank lines, on purpose. The Defender query editor treats a blank line
+// as the end of a query and only runs the part your cursor is in.
+//
+let KnownGood = datatable(SHA256:string, Copy:string) [
+    "ab5d0ed592726bbb39a728a993034823288a7d11c7e5d1828ad1336330efd764", "community.vmware 6.5.0",
+    "b97dc77fa62eedaf3fc99e2a591c3baf7c8a445ed9aece31aae3737831f88d22", "community.vmware 7.0.0",
+    "63ecf1a59970f64bcfbc467067e0d14c76e72309d189b4cf4955d97515d91712", "vmware.vmware 2.10.0",
+    "0fa8a0c4b069e130a1b999e6d147ad9b27471603209b566b4d509cd461712e87", "vmware.vmware 2.11.0",
+    "e6c212390db155a27722f7674cb4282b08304248883a4596fe6c4c07e1d25db8", "vmware.vmware 2.12.0",
+    "1edd895ae46d8dfad748ea21e7e40d1dced621eb7f017a77bf804fe31f5b769c", "vmware.vmware 2.13.0",
+    "0e51e13c2630de561e38cc63754d97a3ec7e241597690e8f2a60b845b7b6eb8d", "vmware.vmware 2.14.0"
+];
+DeviceFileEvents
+| where Timestamp >= datetime(2026-12-07) and ActionType !startswith "FileDeleted"
+| where FileName in ("GALAXY.yml", "FILES.json") and FolderPath has "ansible_collections"
+| where FolderPath contains "/community/vmware/" or FolderPath contains "/vmware/vmware/"
+    or FolderPath contains "/community.vmware-" or FolderPath contains "/vmware.vmware-"
+| lookup kind=leftouter KnownGood on SHA256
+| extend Result = case(
+    FileName == "GALAXY.yml", "Version pulled, see FolderPath",
+    isnotempty(Copy), strcat("OK, matches ", Copy),
+    isempty(SHA256), "No hash recorded, check on the device",
+    "DOES NOT MATCH, escalate")
+| project Timestamp, DeviceName, Account = InitiatingProcessAccountName, Result, FolderPath, SHA256
+| sort by DeviceName asc, Timestamp asc
